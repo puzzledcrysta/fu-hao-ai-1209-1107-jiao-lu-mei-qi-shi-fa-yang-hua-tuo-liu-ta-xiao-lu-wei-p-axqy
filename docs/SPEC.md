@@ -1,0 +1,62 @@
+# coke_desulf_batch 技术规格与接口契约
+
+## 1. 核心业务数据模型
+
+每条喷淋层遥测记录 `SprayReading` 包含以下字段：
+
+| 字段 | 类型 | 单位 / 取值说明 |
+|---|---|---|
+| `reading_id` | `str` | 遥测唯一编号，用于规范排序决胜键 |
+| `tower_id` | `str` | 脱硫塔编号（如 `T-01`） |
+| `spray_level` | `int` | 喷淋层序号（自下而上 `1..6`） |
+| `inlet_h2s_mg_nm3` | `float` | 入口焦炉煤气 $\mathrm{H_2S}$ 浓度（$\text{mg/Nm}^3$） |
+| `outlet_h2s_mg_nm3` | `float` | 出口煤气 $\mathrm{H_2S}$ 浓度（$\text{mg/Nm}^3$） |
+| `alkali_ph` | `float` | 循环脱硫液 pH 值（有效物理范围 `0..14`） |
+| `catalyst_conc_ppm` | `float` | 氧化催化剂浓度（ppm） |
+| `gas_flow_k_nm3h` | `float` | 焦炉煤气流量（$\text{kNm}^3/\text{h}$） |
+| `liquid_gas_ratio` | `float` | 液气比 L/G（$\text{L/m}^3$） |
+| `tower_temp_c` | `float` | 脱硫塔吸收段温度（$^\circ\text{C}$） |
+| `desulf_eff_pct` | `float` | 实测喷淋层脱硫效率（`0..100`，%） |
+| `stage_weight` | `float` | 喷淋层质量传递权重（活跃槽位须 `> 0`） |
+| `is_bypass_slot` | `bool` | 旁路/检修或微批填充空槽标记；为 `True` 时严格零贡献 |
+| `meter_ts` | `int` | DCS 仪表采集 Unix 秒级时间戳 |
+
+模型特征固定顺序为：
+`("inlet_h2s_mg_nm3", "alkali_ph", "catalyst_conc_ppm", "gas_flow_k_nm3h", "liquid_gas_ratio", "tower_temp_c")`。
+
+## 2. 数值对齐与稳健性规格
+
+1. **五态归约等价**：对同一有效遥测集合，逐条累加、任意 `micro_batch_size` 切片、全塔单批、随机乱序排列、按 `spray_level` 分片并任意顺序归并，五种路径最终输出的 `weighted_loss`、`weight_gradients`、`bias_gradient`、`effective_weight_sum` 与更新后权重须严格一致（最大绝对误差 $\le 10^{-13}$，精确摘要一致）。
+2. **旁路与填充零泄漏**：标记 `is_bypass_slot=True` 或 `stage_weight <= 0` 的记录，即使携带极端数值或异常哨兵，不得影响均值、方差、梯度、损失、权重总和或异常隔离告警。
+3. **未来时间窗截断**：当指定 `cutoff_ts` 时，任何 `meter_ts > cutoff_ts` 的样本在 `spray_intake` 阶段剔除，不进入归一化与归约。
+4. **大偏移平移不变与零方差保护**：特征标准化在引入大幅基线平移（如入口 $\mathrm{H_2S}$ 整体增加 $10^9$）时方差与标准化输出保持稳定；当某特征在当前批次内全为常数时，缩放尺度回退至 `1.0` 且标准化值为 `0.0`，禁止产生 `NaN` 或 `Inf`。
+5. **分析仪故障哨兵隔离**：对非有限值（`NaN`/`Inf`）、物理越界值（如负流量、负浓度、pH 越界）及 DCS 离线哨兵（`-999.0`、`-9999.0`、`99999.0`）进行检测隔离，用生效配方基准中心值安全兜底并记录哨兵标记。
+
+## 3. SQLite WAL 持久化表结构
+
+`tower_state` 在 WAL 模式下维护四张核心表：
+
+- `alkali_formulas`：`(formula_version, tower_id, feature_names_json, center_json, scale_json, weights_json, bias, base_alkali_g_l, status, created_ts, note)`；按 `(tower_id, formula_version)` 唯一约束。
+- `desulf_checkpoints`：`(checkpoint_id, tower_id, formula_version, step_index, weights_json, bias, grad_norm, effective_samples, digest_hex, created_ts)`。
+- `tower_commit_log`：`(batch_id PRIMARY KEY, tower_id, formula_version, target_version, sample_count, active_count, bypass_count, loss_value, grad_digest, status, payload_json, created_ts)`；保证同一 `batch_id` 重复提交幂等返回，冲突摘要拒绝。
+- `quarantined_stages`：`(quarantine_id, batch_id, tower_id, spray_level, reading_id, reason_code, severity, downweight_factor, outlet_h2s_mg_nm3, created_ts)`。
+
+## 4. HTTP API 契约
+
+- `GET /healthz` -> `200 {"status": "ok", "db_mode": "wal", "towers": [...]}`
+- `GET /routes` -> `200 {"routes": [...]}`
+- `POST /api/desulf/batches`
+  - 请求体：`{"tower_id": "T-01", "batch_id": "B-001", "cutoff_ts": 1700003600, "micro_batch_size": 4, "expected_version": 1, "readings": [...]}`
+  - 响应体：`200` 返回 `batch_id`、`applied_version`、`idempotent_replay`、`reduction_digest`、`weighted_loss`、`dosage_advice`、`guard_summary`、`audit_verdict`；版本冲突返回 `409`。
+- `GET /api/desulf/formulas?tower_id=T-01` -> `200` 返回当前 `active_formula` 与 `history` 版本列表。
+- `POST /api/desulf/rollback`
+  - 请求体：`{"tower_id": "T-01", "target_version": 1, "reason": "high_h2s_drift"}`
+  - 响应体：`200` 返回 `restored_version`、`rolled_back_versions`、`rolled_back_batches`。
+- `GET /api/desulf/audit?tower_id=T-01` -> `200` 返回 `active_version`、`commit_count`、`rolled_back_count`、`quarantined_count`、`stage_drift`、`recent_commits`。
+
+## 5. CLI 命令接口
+
+- `python3 -m coke_desulf_batch.cli demo`：创建临时数据库并运行多喷淋层微批提交、配比建议与对账输出。
+- `python3 -m coke_desulf_batch.cli bench --items 600 --batches 30`：运行流式微批吞吐与 `tracemalloc` 峰值内存基准测试。
+- `python3 -m coke_desulf_batch.cli fault-replay`：执行五态等价模糊对拍与并发换版/回滚脏态隔离回放。
+- `python3 -m coke_desulf_batch.cli serve --host 127.0.0.1 --port 18486`：启动标准库多线程 HTTP 服务。

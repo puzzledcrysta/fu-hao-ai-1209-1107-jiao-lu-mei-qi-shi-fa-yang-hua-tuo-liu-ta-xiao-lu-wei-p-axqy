@@ -1,0 +1,17 @@
+services:
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "18486:18486"
+    environment:
+      PYTHONPATH: /app/src
+      DESULF_DB_PATH: /app/data/coke_desulf.sqlite3
+      DESULF_HOST: 0.0.0.0
+      DESULF_PORT: "18486"
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:18486/healthz', timeout=2)"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
