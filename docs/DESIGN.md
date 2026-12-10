@@ -29,11 +29,13 @@ Level 2:      tower_reduce    │
 Level 3:        scrub_sched ◄─┘ (reads tower_state)
                     │
                     ▼
-Level 4:        gas_audit
-                    │
-                    ▼
-Level 5:       scrub_replay
+Level 4:        gas_audit      review_flow
+                    │               │
+                    ▼               ▼
+Level 5:       scrub_replay ◄─── (reads review_flow)
 ```
+
+> `stage_drift` 是位于 Level 0/1 之间的无环共享叶子内核：`scrub_sched`（提交前门禁）与 `gas_audit`（对账裁决）共用同一套 `Fraction` 精确加权离散度计算，确保“超限即冻结”在两处判定一致。`batch_review` 是 `review_flow` 的同名别名包。
 
 - **基础层（Level 0）**：`tower_state` 负责 SQLite WAL 存储、乐观锁与回滚；`spray_intake` 负责时间窗截断、旁路掩码与微批/塔层切分。两者互不依赖。
 - **预处理与裁决层（Level 1）**：`alkali_norm` 绑定生效配方完成平移不变特征归一化与分析仪哨兵隔离；`sulfur_guard` 检测喷淋层液泛/沟流及出口 $\mathrm{H_2S}$ 超标并生成降权与隔离记录。
@@ -49,6 +51,7 @@ Level 5:       scrub_replay
 4. `sulfur_guard` 对异常喷淋层执行降权或硬隔离，并将隔离明细与 `batch_id` 关联写入 `tower_state.quarantined_stages`。
 5. `tower_reduce` 合并全部微批分片后产出确定性 `reduction_digest`；`scrub_sched` 在同一事务中校验乐观锁版本与 `batch_id` 幂等键，推进新配方版本与检查点。
 6. 当触发 `rollback_formula(tower_id, target_version)` 时，`tower_state` 将所有高于目标版本的配方与提交日志标记为 `rolled_back`，下游 `alkali_norm` 与 `gas_audit` 仅采纳有效谱系内的检查点与提交摘要，彻底隔绝已撤回版本的参数污染。
+7. **复核生命周期与版本谱系裁定（`review_flow`）**：对账 `HOLD`（尤其是跨层效率离散度超限）的批次以 `pending_review` 落 `batch_reviews`，并保存候选更新快照；离散度门禁在 `scrub_sched` 提交前执行，因此超限批次不会推进配方版本，配碱建议同时冻结在绑定配方的 `base_alkali_g_l`。旧批待复核期间，未钉版本的并发合格批次由调度器的乐观锁冲突重试逐条重基到最新谱系并全部生效，显式 `expected_version` 仍保持 `409` 语义。回滚事务会把所有钉版高于目标版本的待复核批自动置为 `voided_rollback` 并追加证据；化验补齐时 `ReviewFlowService` 运行确定性谱系裁定：钉版仍是 active 则原子发布候选更新（`approved_published` + 新版本/检查点），已换版则驳回旧批（`reject_version_skew`，不覆盖新谱系），钉版已撤销则维持 `auto_voided`。所有状态迁移与裁定依据写入只追加的 `review_evidence`，形成可审计依据链。
 
 ## 4. 后续演进扩展点
 

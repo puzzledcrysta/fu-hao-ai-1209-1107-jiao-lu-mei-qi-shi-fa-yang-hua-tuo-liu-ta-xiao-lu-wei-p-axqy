@@ -1,9 +1,10 @@
-"""Micro-batch gradient scheduler, norm clipping, and alkali dosage advisor."""
+"""Micro-batch gradient accumulation, norm clipping, and alkali dosage advisor."""
 
 from .contracts import (
     AlkaliDosageAdvice,
     BatchExecutionRequest,
     BatchStepResult,
+    PlannedFormulaUpdate,
     ScrubScheduleConfig,
 )
 from .service import (
@@ -16,6 +17,7 @@ __all__ = [
     "AlkaliDosageAdvice",
     "BatchExecutionRequest",
     "BatchStepResult",
+    "PlannedFormulaUpdate",
     "ScrubScheduleConfig",
     "ScrubSchedulerService",
     "clip_gradient_vector",

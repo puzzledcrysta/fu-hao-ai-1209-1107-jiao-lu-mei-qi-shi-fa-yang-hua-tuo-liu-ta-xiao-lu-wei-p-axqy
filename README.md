@@ -26,6 +26,9 @@ PYTHONPATH=src python3 -m coke_desulf_batch.cli bench --items 600 --batches 30
 # 运行五态数值等价对拍与并发回滚脏态隔离回放
 PYTHONPATH=src python3 -m coke_desulf_batch.cli fault-replay
 
+# 运行复核生命周期回放（超限冻结、并发合格批生效、回滚撤销、化验换版裁定留据）
+PYTHONPATH=src python3 -m coke_desulf_batch.cli review-replay --concurrency 6
+
 # 启动本地标准库 HTTP API（默认监听 18486 端口）
 PYTHONPATH=src python3 -m coke_desulf_batch.cli serve --host 127.0.0.1 --port 18486
 ```
@@ -41,7 +44,9 @@ PYTHONPATH=src python3 -m coke_desulf_batch.cli serve --host 127.0.0.1 --port 18
 - `tower_reduce`：基于规范主键排序的精确有理归约器，保障逐条、微批、全塔合批、乱序到达与按喷淋层分片五种执行路径结果一致。
 - `scrub_sched`：微批梯度累积、L2 范数裁剪、步进衰减系数更新及碱液投加配比建议生成。
 - `gas_audit`：批前/批后数值对账摘要、跨喷淋层效率离散度漂移指标与异常批次挂起裁决。
-- `scrub_replay`：五态等价对拍器、配方换版与回滚脏态隔离回放器，以及 `tracemalloc` 线性内存基准器。
+- `review_flow`：挂起批次复核队列、化验补齐后的版本谱系系统裁定（同谱系发布/换版驳回/回滚撤销）、候选更新原子发布与只追加证据链；`batch_review` 为其同名别名包。
+- `scrub_replay`：五态等价对拍器、配方换版与回滚脏态隔离回放器、复核生命周期事故回放器，以及 `tracemalloc` 线性内存基准器。
+- `stage_drift`：被调度层与对账层共享的精确有理跨层效率离散度内核，保证超限门禁两处判定完全一致。
 
 ## HTTP API 端点
 
@@ -53,8 +58,13 @@ PYTHONPATH=src python3 -m coke_desulf_batch.cli serve --host 127.0.0.1 --port 18
 | `GET` | `/routes` | 返回当前服务暴露的全部路由清单 |
 | `POST` | `/api/desulf/batches` | 提交脱硫塔喷淋层微批采样，执行对齐归约、参数更新与碱液配比建议 |
 | `GET` | `/api/desulf/formulas` | 查询指定脱硫塔的生效碱液配方及历史版本列表 |
-| `POST` | `/api/desulf/rollback` | 按目标版本号执行配方回滚，隔离高版本提交并恢复检查点 |
-| `GET` | `/api/desulf/audit` | 获取脱硫塔最新对账摘要、跨层漂移统计与异常隔离明细 |
+| `POST` | `/api/desulf/rollback` | 按目标版本号执行配方回滚，隔离高版本提交、自动撤销依赖已撤配方的待复核批次并留证 |
+| `GET` | `/api/desulf/audit` | 获取脱硫塔最新对账摘要、跨层漂移统计与异常隔离明细（含复核计数与待复核队列） |
+| `GET` | `/api/desulf/reviews` | 查询复核队列（可按 `tower_id`、`status=pending/approved/rejected/voided` 过滤） |
+| `GET` | `/api/desulf/reviews/{batch_id}` | 查询单个复核记录与完整证据链 |
+| `POST` | `/api/desulf/reviews/{batch_id}/lab` | 化验补齐并触发系统裁定：同谱系发布、换版驳回或回滚撤销，全程留依据 |
+| `POST` | `/api/desulf/reviews/{batch_id}/adjudicate` | 对既有化验/状态重跑确定性版本谱系裁定 |
+| `POST` | `/api/desulf/reviews/{batch_id}/decide` | 应用显式 `approve_publish` / `reject` 复核决定（谱系不满足时 `409`） |
 
 详细设计边界见 [docs/DESIGN.md](docs/DESIGN.md)，字段与接口规格见 [docs/SPEC.md](docs/SPEC.md)。
 

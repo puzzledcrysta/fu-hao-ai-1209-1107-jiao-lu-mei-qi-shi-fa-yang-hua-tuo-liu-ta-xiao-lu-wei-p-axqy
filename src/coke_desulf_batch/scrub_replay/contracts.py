@@ -66,6 +66,45 @@ class FaultReplaySummary:
     parity: FiveWayParityReport
     rollback: RollbackIsolationReport
     all_passed: bool
+    review: object | None = None
 
     def as_dict(self) -> dict[str, object]:
-        return {"parity": self.parity.as_dict(), "rollback": self.rollback.as_dict(), "all_passed": self.all_passed}
+        return {
+            "parity": self.parity.as_dict(),
+            "rollback": self.rollback.as_dict(),
+            "review": self.review.as_dict() if self.review is not None else None,
+            "all_passed": self.all_passed,
+        }
+
+
+@dataclass(frozen=True)
+class ReviewLifecycleReport:
+    """End-to-end verification of the pending-review / version / rollback / lab adjudication rules."""
+
+    dispersion_batch_id: str
+    dispersion_verdict: str
+    dispersion_pct: float
+    formula_frozen_at_version: int
+    advice_frozen: bool
+    advice_recommended_g_l: float
+    review_opened_pending: bool
+    concurrent_batch_count: int
+    concurrent_all_effective: bool
+    concurrent_final_version: int
+    rollback_target_version: int
+    rollback_voided_batches: tuple[str, ...]
+    rollback_auto_void_verified: bool
+    skew_adjudication_decision: str
+    skew_rejected_with_evidence: bool
+    same_lineage_publish_decision: str
+    same_lineage_publish_version: int | None
+    publish_with_evidence: bool
+    evidence_event_count: int
+    passed: bool
+    checks: tuple[str, ...] = ()
+
+    def as_dict(self) -> dict[str, object]:
+        data = asdict(self)
+        data["rollback_voided_batches"] = list(self.rollback_voided_batches)
+        data["checks"] = list(self.checks)
+        return data

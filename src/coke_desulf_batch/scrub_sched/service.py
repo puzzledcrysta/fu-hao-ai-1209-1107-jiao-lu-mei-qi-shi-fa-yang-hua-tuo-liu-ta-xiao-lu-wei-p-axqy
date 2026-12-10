@@ -3,16 +3,22 @@
 from __future__ import annotations
 
 import math
+import time
+from dataclasses import replace
 from typing import Iterable, Mapping
 
 from ..alkali_norm.service import AlkaliNormService
 from ..spray_intake.contracts import IntakeSummary, IntakeWindowPolicy, MaskedMicroBatch, SprayReading
 from ..spray_intake.service import SprayIntakeService, coerce_spray_reading
+from ..stage_drift import compute_stage_drift_metrics
 from ..sulfur_guard.service import SulfurGuardService
 from ..tower_reduce.service import TowerReduceService
-from ..tower_state.contracts import AlkaliFormula
+from ..tower_state.contracts import AlkaliFormula, OptimisticLockError
 from ..tower_state.service import TowerStateStore
-from .contracts import AlkaliDosageAdvice, BatchExecutionRequest, BatchStepResult, ScrubScheduleConfig
+from .contracts import (
+    AlkaliDosageAdvice, BatchExecutionRequest, BatchStepResult,
+    PlannedFormulaUpdate, ScrubScheduleConfig,
+)
 
 
 def compute_decayed_lr(base_lr: float, lr_decay: float, step_index: int) -> float:
@@ -113,6 +119,35 @@ class ScrubSchedulerService:
         request: BatchExecutionRequest,
         raw_readings: Iterable[SprayReading | Mapping[str, object]] | None = None,
     ) -> BatchStepResult:
+        """Execute a batch, resolving unpinned concurrent version races by re-basing.
+
+        Callers that explicitly pin ``expected_version`` keep strict optimistic-lock
+        semantics (a stale pin raises ``OptimisticLockError`` -> HTTP 409).  Unpinned
+        submissions (``expected_version is None``), such as concurrent qualified
+        batches arriving while an old batch is under review, recompute against the
+        newest active lineage and retry until the commit lands, so every qualified
+        batch takes effect.
+        """
+        max_attempts = 64
+        last_error: OptimisticLockError | None = None
+        for attempt in range(max_attempts):
+            try:
+                return self._run_batch_once(request, raw_readings)
+            except OptimisticLockError as exc:
+                last_error = exc
+                if request.expected_version is not None:
+                    raise
+                # Another concurrent qualified batch advanced the lineage.  Re-read
+                # the active formula on the next attempt and recompute the update.
+                time.sleep(min(0.002 * attempt, 0.02))
+        assert last_error is not None
+        raise last_error
+
+    def _run_batch_once(
+        self,
+        request: BatchExecutionRequest,
+        raw_readings: Iterable[SprayReading | Mapping[str, object]] | None = None,
+    ) -> BatchStepResult:
         """Execute full micro-batch alignment, reduction, clipping, and versioned commit."""
         formula = self._store.ensure_tower_formula(request.tower_id, now_ts=request.now_ts)
         existing_commit = self._store.get_commit(request.batch_id) if request.commit else None
@@ -158,12 +193,46 @@ class ScrubSchedulerService:
         candidate_weights = tuple(w - lr * g for w, g in zip(formula.weights, clipped_w)) if has_effective else formula.weights
         candidate_bias = (formula.bias - lr * clipped_b) if has_effective else formula.bias
 
+        # Inter-stage efficiency dispersion is a pre-commit gate: when it exceeds
+        # the limit the batch must suspend without changing the effective formula
+        # or issuing a new alkali recommendation.
+        _stage_metrics, dispersion = compute_stage_drift_metrics(coerced, request.cutoff_ts)
+        drift_excessive = dispersion > cfg.max_stage_dispersion_pct
+
         dosage = self.compute_dosage_advice(
             formula, reduction.predicted_mean_eff_pct, reduction.observed_mean_eff_pct,
             guard_report.max_outlet_h2s_mg_nm3, has_effective,
         )
-        should_hold = (not guard_report.compliance_passed) or (not has_effective) or (reduction.weighted_loss > cfg.max_hold_loss)
+        if drift_excessive:
+            # Freeze the published alkali advice at the bound formula's current
+            # base concentration; the field must not receive a changed suggestion.
+            dosage = replace(
+                dosage,
+                recommended_alkali_g_l=float(formula.base_alkali_g_l),
+                delta_alkali_g_l=0.0,
+                action_label="maintain_current_dosage",
+                frozen=True,
+                freeze_reason=f"stage_dispersion_excessive:{dispersion:.2f}pct>{cfg.max_stage_dispersion_pct:.2f}pct",
+            )
+
+        hold_reasons: list[str] = []
+        if not guard_report.compliance_passed:
+            hold_reasons.append(f"compliance_gate:{guard_report.gate_reason}")
+        if not has_effective:
+            hold_reasons.append("no_active_spray_readings")
+        if reduction.weighted_loss > cfg.max_hold_loss:
+            hold_reasons.append(f"loss_threshold_exceeded:{reduction.weighted_loss:.3f}")
+        if drift_excessive:
+            hold_reasons.append(
+                f"stage_dispersion_excessive:{dispersion:.2f}pct>{cfg.max_stage_dispersion_pct:.2f}pct"
+            )
+        should_hold = bool(hold_reasons)
         commit_status = "held" if should_hold else "committed"
+
+        planned_update = PlannedFormulaUpdate(
+            tuple(candidate_weights), float(candidate_bias), float(dosage.recommended_alkali_g_l),
+            float(clipped_norm), float(lr),
+        )
 
         if request.commit:
             payload = {
@@ -172,8 +241,14 @@ class ScrubSchedulerService:
                 "gate_reason": guard_report.gate_reason,
                 "dosage_action": dosage.action_label,
                 "recommended_alkali_g_l": dosage.recommended_alkali_g_l,
+                "dosage_frozen": dosage.frozen,
+                "freeze_reason": dosage.freeze_reason,
                 "quarantined_count": guard_report.quarantined_count,
                 "weighted_loss": reduction.weighted_loss,
+                "stage_dispersion_pct": dispersion,
+                "stage_dispersion_limit_pct": cfg.max_stage_dispersion_pct,
+                "hold_reasons": hold_reasons,
+                "planned_update": planned_update.as_dict(),
             }
             updated_formula, commit_rec, is_replay = self._store.commit_batch_update(
                 request.batch_id, request.tower_id, expected_version, candidate_weights, candidate_bias,
@@ -194,5 +269,5 @@ class ScrubSchedulerService:
         return BatchStepResult(
             request.batch_id, request.tower_id, request.execution_mode, formula.formula_version,
             applied_version, is_replay, final_status, lr, raw_norm, clipped_norm, was_clipped,
-            intake_summary, guard_report, reduction, updated_formula, dosage,
+            intake_summary, guard_report, reduction, updated_formula, dosage, planned_update,
         )

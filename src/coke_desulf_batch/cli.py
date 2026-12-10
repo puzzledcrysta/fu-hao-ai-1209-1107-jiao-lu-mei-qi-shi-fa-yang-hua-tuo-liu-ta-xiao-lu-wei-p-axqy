@@ -61,6 +61,12 @@ def run_fault_replay_command(seeds: int = 8) -> dict[str, object]:
     return {"command": "fault-replay", "summary": ScrubReplayService().run_fault_replay(seeds).as_dict()}
 
 
+def run_review_replay_command(concurrency: int = 6) -> dict[str, object]:
+    """Run the pending-review / version-skew / rollback-void / lab adjudication replay."""
+    report = ScrubReplayService().run_review_lifecycle_replay(concurrent_batches=concurrency)
+    return {"command": "review-replay", "report": report.as_dict()}
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="coke_desulf_batch",
@@ -73,6 +79,11 @@ def build_parser() -> argparse.ArgumentParser:
     bench_p.add_argument("--batches", type=int, default=30, help="Total streaming micro-batches")
     replay_p = sub.add_parser("fault-replay", help="Run 5-way parity fuzzer and rollback replay")
     replay_p.add_argument("--seeds", type=int, default=8, help="Parity fuzz seed count")
+    review_p = sub.add_parser(
+        "review-replay",
+        help="Replay review hold/freeze, concurrent qualified batches, rollback void, and lab adjudication",
+    )
+    review_p.add_argument("--concurrency", type=int, default=6, help="Concurrent qualified batches")
     serve_p = sub.add_parser("serve", help="Start standard-library HTTP API server")
     serve_p.add_argument("--host", default=os.environ.get("DESULF_HOST", "127.0.0.1"), help="Bind host")
     serve_p.add_argument("--port", type=int, default=int(os.environ.get("DESULF_PORT", "18486")), help="Bind port")
@@ -93,6 +104,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         payload = run_fault_replay_command(args.seeds)
         print(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True))
         return 0 if payload["summary"]["all_passed"] else 1
+    if args.subcommand == "review-replay":
+        payload = run_review_replay_command(args.concurrency)
+        print(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True))
+        return 0 if payload["report"]["passed"] else 1
     if args.subcommand == "serve":
         server = create_http_server(args.host, args.port, args.db_path)
         print(

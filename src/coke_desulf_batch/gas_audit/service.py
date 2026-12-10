@@ -4,14 +4,18 @@ from __future__ import annotations
 
 import hashlib
 import math
-from fractions import Fraction
 from typing import Iterable
 
 from ..scrub_sched.contracts import BatchStepResult
 from ..spray_intake.contracts import SprayReading
+from ..stage_drift import compute_stage_drift_metrics
 from ..tower_reduce.contracts import TowerReductionResult
 from ..tower_reduce.service import compare_reductions
-from ..tower_state.contracts import AlkaliFormula
+from ..tower_state.contracts import (
+    REVIEW_PENDING,
+    REVIEW_VOIDED_ROLLBACK,
+    AlkaliFormula,
+)
 from ..tower_state.service import TowerStateStore
 from .contracts import CrossStageDriftMetric, ParityAuditReport, TowerAuditDigest
 
@@ -43,49 +47,18 @@ class GasAuditService:
         self._max_stage_dispersion_pct = float(max_stage_dispersion_pct)
         self._max_loss_threshold = float(max_loss_threshold)
 
+    @property
+    def max_stage_dispersion_pct(self) -> float:
+        """Configured inter-stage dispersion HOLD limit in percentage points."""
+        return self._max_stage_dispersion_pct
+
     def compute_stage_drift(
         self,
         readings: Iterable[SprayReading],
         cutoff_ts: int | None = None,
     ) -> tuple[tuple[CrossStageDriftMetric, ...], float]:
         """Compute exact weighted per-spray-level metrics and inter-stage dispersion."""
-        grouped: dict[int, list[SprayReading]] = {}
-        for item in readings:
-            if cutoff_ts is not None and item.meter_ts > cutoff_ts:
-                continue
-            grouped.setdefault(item.spray_level, []).append(item)
-
-        metrics: list[CrossStageDriftMetric] = []
-        active_stage_means: list[float] = []
-        for level in sorted(grouped):
-            w_sum = eff_num = out_num = Fraction(0)
-            active_cnt = bypass_cnt = 0
-            eff_vals: list[float] = []
-
-            for r in grouped[level]:
-                if r.is_bypass_slot or (not math.isfinite(r.stage_weight)) or r.stage_weight <= 0.0:
-                    bypass_cnt += 1
-                    continue
-                if not (math.isfinite(r.desulf_eff_pct) and math.isfinite(r.outlet_h2s_mg_nm3)):
-                    continue
-                wf = Fraction(float(r.stage_weight))
-                w_sum += wf
-                eff_num += wf * Fraction(float(r.desulf_eff_pct))
-                out_num += wf * Fraction(float(r.outlet_h2s_mg_nm3))
-                eff_vals.append(float(r.desulf_eff_pct))
-                active_cnt += 1
-
-            if active_cnt > 0 and w_sum > 0:
-                mean_eff, mean_out = float(eff_num / w_sum), float(out_num / w_sum)
-                min_eff, max_eff = min(eff_vals), max(eff_vals)
-                active_stage_means.append(mean_eff)
-            else:
-                mean_eff = mean_out = min_eff = max_eff = 0.0
-
-            metrics.append(CrossStageDriftMetric(level, active_cnt, bypass_cnt, mean_eff, mean_out, min_eff, max_eff))
-
-        dispersion = (max(active_stage_means) - min(active_stage_means)) if len(active_stage_means) >= 2 else 0.0
-        return tuple(metrics), dispersion
+        return compute_stage_drift_metrics(readings, cutoff_ts)
 
     def reconcile_batch(
         self,
@@ -152,8 +125,13 @@ class GasAuditService:
             }
             for c in [c for c in all_commits if c.status != "rolled_back"][-recent_limit:]
         )
+        reviews = self._store.list_batch_reviews(tower_id)
+        pending_review_count = sum(1 for r in reviews if r.status == REVIEW_PENDING)
+        voided_review_count = sum(1 for r in reviews if r.status == REVIEW_VOIDED_ROLLBACK)
+        closed_review_count = len(reviews) - pending_review_count
         return TowerAuditDigest(
             tower_id, active_formula.formula_version, formula_parameter_digest(active_formula),
             len(active_commits), len(held_commits), len(rolled_commits), len(quarantined),
             latest_ckpt.formula_version if latest_ckpt is not None else None, stage_metrics, recent_dicts,
+            pending_review_count, closed_review_count, voided_review_count,
         )

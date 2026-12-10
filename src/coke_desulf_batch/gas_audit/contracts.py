@@ -61,6 +61,9 @@ class TowerAuditDigest:
     latest_checkpoint_version: int | None
     stage_metrics: tuple[CrossStageDriftMetric, ...]
     recent_active_batches: tuple[dict[str, object], ...]
+    pending_review_count: int = 0
+    closed_review_count: int = 0
+    voided_review_count: int = 0
 
     def as_dict(self) -> dict[str, object]:
         data = asdict(self)

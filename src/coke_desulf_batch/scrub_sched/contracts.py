@@ -23,6 +23,29 @@ class ScrubScheduleConfig:
     max_alkali_g_l: float = 32.0
     alkali_gain_per_pct: float = 0.45
     max_hold_loss: float = 250.0
+    # Inter-spray-stage efficiency dispersion limit (percentage points).  When
+    # exceeded the batch is suspended before any formula/advice change.
+    max_stage_dispersion_pct: float = 18.0
+
+
+@dataclass(frozen=True)
+class PlannedFormulaUpdate:
+    """The deterministic parameter update a batch computed but may not have committed."""
+
+    weights: tuple[float, ...]
+    bias: float
+    base_alkali_g_l: float
+    grad_norm: float
+    learning_rate: float
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "weights": list(self.weights),
+            "bias": self.bias,
+            "base_alkali_g_l": self.base_alkali_g_l,
+            "grad_norm": self.grad_norm,
+            "learning_rate": self.learning_rate,
+        }
 
 
 @dataclass(frozen=True)
@@ -37,6 +60,8 @@ class AlkaliDosageAdvice:
     observed_mean_eff_pct: float
     target_eff_pct: float
     action_label: str
+    frozen: bool = False
+    freeze_reason: str = ""
 
     def as_dict(self) -> dict[str, object]:
         return asdict(self)
@@ -78,6 +103,7 @@ class BatchStepResult:
     reduction: TowerReductionResult
     updated_formula: AlkaliFormula
     dosage_advice: AlkaliDosageAdvice
+    planned_update: PlannedFormulaUpdate | None = None
 
     def as_dict(self) -> dict[str, object]:
         return {
@@ -97,4 +123,5 @@ class BatchStepResult:
             "reduction": self.reduction.as_dict(),
             "updated_formula": self.updated_formula.as_dict(),
             "dosage_advice": self.dosage_advice.as_dict(),
+            "planned_update": self.planned_update.as_dict() if self.planned_update is not None else None,
         }

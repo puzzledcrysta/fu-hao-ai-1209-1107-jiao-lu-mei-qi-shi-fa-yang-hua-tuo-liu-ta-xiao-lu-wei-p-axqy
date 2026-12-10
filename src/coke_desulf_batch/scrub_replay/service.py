@@ -3,19 +3,60 @@
 from __future__ import annotations
 
 import random
+import threading
 import time
 import tracemalloc
 
 from ..alkali_norm.service import AlkaliNormService
 from ..gas_audit.service import GasAuditService
+from ..review_flow import ReviewFlowService
 from ..scrub_sched.contracts import BatchExecutionRequest
 from ..scrub_sched.service import ScrubSchedulerService
 from ..spray_intake.contracts import MaskedMicroBatch, SprayReading
 from ..sulfur_guard.service import SulfurGuardService
 from ..tower_reduce.service import TowerReduceService, compare_reductions
-from ..tower_state.contracts import OptimisticLockError
+from ..tower_state.contracts import (
+    DECISION_APPROVE_PUBLISH,
+    DECISION_REJECT_STALE,
+    OptimisticLockError,
+    REVIEW_VOIDED_ROLLBACK,
+)
 from ..tower_state.service import TowerStateStore
-from .contracts import FaultReplaySummary, FiveWayParityReport, MemoryScalingReport, RollbackIsolationReport
+from .contracts import (
+    FaultReplaySummary,
+    FiveWayParityReport,
+    MemoryScalingReport,
+    ReviewLifecycleReport,
+    RollbackIsolationReport,
+)
+
+
+def build_drift_scenario_readings(
+    tower_id: str,
+    tag: str,
+    stage_means: tuple[tuple[int, float], ...] = ((1, 98.5), (2, 77.0), (3, 97.5), (4, 79.0)),
+    per_level: int = 3,
+    base_ts: int = 1700000000,
+) -> tuple[SprayReading, ...]:
+    """Build healthy-but-highly-dispersed stage readings that trip the drift gate.
+
+    All outlets/features stay inside the guard compliance envelope; only the
+    per-stage efficiency means diverge beyond the default 18 percentage points.
+    """
+    readings: list[SprayReading] = []
+    idx = 0
+    for level, mean_eff in stage_means:
+        for k in range(per_level):
+            eff = round(float(mean_eff) + (k - (per_level - 1) / 2.0) * 0.6, 4)
+            readings.append(
+                SprayReading(
+                    f"{tower_id}-DRIFT-{tag}-L{level}-{k}", tower_id, level,
+                    5200.0, 12.0, 8.7, 28.0, 75.0, 18.0 + float(level), 33.0,
+                    eff, round(1.2 + 0.1 * level, 4), False, base_ts + idx * 10,
+                )
+            )
+            idx += 1
+    return tuple(readings)
 
 
 def generate_tower_telemetry(
@@ -229,8 +270,242 @@ class ScrubReplayService:
             round(peak_kib, 2), peak_kib <= max_memory_kib,
         )
 
+    def run_review_lifecycle_replay(self, concurrent_batches: int = 6) -> ReviewLifecycleReport:
+        """Replay the full review incident: drift freeze, concurrency, rollback void,
+        lab-skew adjudication, and same-lineage publication with evidence."""
+        store = TowerStateStore(":memory:")
+        checks: list[str] = []
+        try:
+            flow = ReviewFlowService(state_store=store)
+
+            # ---- Tower A: dispersion hold freezes formula + advice -------------
+            tower_a = "T-REV-LIFE"
+            store.ensure_tower_formula(tower_a, now_ts=1700000000)
+            disp_rows = build_drift_scenario_readings(tower_a, "A1", base_ts=1700000100)
+            disp_req = BatchExecutionRequest(
+                "REV-DISP-1", tower_a, disp_rows, None, 3, 0, "micro_batch", None, True, 1700000200
+            )
+            disp_out = flow.submit_batch(disp_req)
+            disp_step = disp_out.step
+            disp_report = disp_out.report
+            disp_review = disp_out.review
+            dispersion_pct = float(disp_report.stage_eff_dispersion_pct)
+            dispersion_verdict = disp_report.verdict
+            formula_frozen_version = store.get_active_formula(tower_a).formula_version
+            advice = disp_step.dosage_advice
+            advice_frozen = bool(advice.frozen and advice.action_label == "maintain_current_dosage")
+            advice_recommended = float(advice.recommended_alkali_g_l)
+            review_opened = disp_review is not None and disp_review.status == "pending_review"
+            checks.append(
+                f"dispersion_hold:verdict={dispersion_verdict},disp={dispersion_pct:.2f},"
+                f"reasons={list(disp_report.hold_reasons)}"
+            )
+            checks.append(
+                f"freeze:formula_v{formula_frozen_version},advice_frozen={advice_frozen},"
+                f"recommended={advice_recommended}"
+            )
+
+            # ---- Concurrent qualified batches while the old review is pending ----
+            n = max(2, int(concurrent_batches))
+            barrier = threading.Barrier(n)
+            outcomes: list[object] = []
+            errors: list[BaseException] = []
+            outcome_lock = threading.Lock()
+
+            def _worker(idx: int) -> None:
+                try:
+                    rows, cutoff = generate_tower_telemetry(
+                        tower_a, 12, seed=500 + idx, base_ts=1700001000 + idx * 1000
+                    )
+                    req = BatchExecutionRequest(
+                        f"REV-Q-{idx:02d}", tower_a, tuple(rows), cutoff, 4, 0,
+                        "micro_batch", None, True, 1700002000 + idx,
+                    )
+                    barrier.wait(timeout=10)
+                    out = flow.submit_batch(req)
+                    with outcome_lock:
+                        outcomes.append(out.step)
+                except BaseException as exc:  # captured for the replay verdict
+                    with outcome_lock:
+                        errors.append(exc)
+
+            threads = [
+                threading.Thread(target=_worker, args=(i,), name=f"rev-q-{i}")
+                for i in range(n)
+            ]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=30)
+
+            committed_ids = {c.batch_id for c in store.list_commits(tower_a) if c.status == "committed"}
+            applied_versions = sorted(int(s.applied_formula_version) for s in outcomes if hasattr(s, "applied_formula_version"))
+            concurrent_all_effective = (
+                not errors
+                and len(outcomes) == n
+                and all(f"REV-Q-{i:02d}" in committed_ids for i in range(n))
+                and applied_versions == list(range(2, 2 + n))
+            )
+            concurrent_final_version = store.get_active_formula(tower_a).formula_version
+            checks.append(
+                f"concurrency:batches={n},effective={concurrent_all_effective},"
+                f"applied={applied_versions},final_v{concurrent_final_version},errors={len(errors)}"
+            )
+
+            # ---- Lab supplement after version change -> system rejects stale publish
+            lab_review, skew_ruling = flow.supplement_and_adjudicate(
+                "REV-DISP-1",
+                lab_payload={"lab_eff_pct": 91.2, "lab_outlet_h2s": 18.0, "analyst": "LAB-7", "confirmed": True},
+                actor="lab_assay", now_ts=1700003000,
+            )
+            skew_evidence = store.list_review_evidence("REV-DISP-1")
+            active_after_skew = store.get_active_formula(tower_a).formula_version
+            skew_rejected_with_evidence = (
+                skew_ruling.decision == DECISION_REJECT_STALE
+                and skew_ruling.publishable is False
+                and lab_review.status == "rejected"
+                and active_after_skew == 1 + n
+                and len(skew_evidence) >= 3
+                and any(e.event_type == "lab_supplemented" for e in skew_evidence)
+                and any(e.event_type == "review_adjudicated_reject" for e in skew_evidence)
+                and bool(skew_ruling.evidence_digest)
+            )
+            checks.append(
+                f"skew_adjudication:decision={skew_ruling.decision},"
+                f"rule={skew_ruling.rule_code},review_status={lab_review.status},"
+                f"active_v{active_after_skew},evidence_events={len(skew_evidence)}"
+            )
+
+            # ---- Tower B: review pinned to a version the rollback withdraws -------
+            tower_b = "T-REV-RB"
+            store.ensure_tower_formula(tower_b, now_ts=1700004000)
+            qb_rows, qb_cutoff = generate_tower_telemetry(tower_b, 14, seed=701, base_ts=1700004100)
+            flow.submit_batch(BatchExecutionRequest(
+                "REV-RB-Q1", tower_b, tuple(qb_rows), qb_cutoff, 4, 0,
+                "micro_batch", None, True, 1700004500,
+            ))
+            rb_v2 = store.get_active_formula(tower_b).formula_version
+            drift_b = build_drift_scenario_readings(tower_b, "B1", base_ts=1700005000)
+            flow.submit_batch(BatchExecutionRequest(
+                "REV-RB-DISP-2", tower_b, drift_b, None, 3, 0,
+                "micro_batch", None, True, 1700005100,
+            ))
+            rb_review_before = store.get_batch_review("REV-RB-DISP-2")
+            rb_res = store.rollback_formula(tower_b, 1, "review_lifecycle_rollback", now_ts=1700006000)
+            rb_review_after = store.get_batch_review("REV-RB-DISP-2")
+            rb_evidence = store.list_review_evidence("REV-RB-DISP-2")
+            rollback_auto_void_verified = (
+                rb_v2 == 2
+                and rb_review_before is not None and rb_review_before.status == "pending_review"
+                and rb_review_before.base_formula_version == 2
+                and rb_res.voided_review_batches == ("REV-RB-DISP-2",)
+                and rb_review_after is not None
+                and rb_review_after.status == REVIEW_VOIDED_ROLLBACK
+                and any(e.event_type == "review_auto_voided_rollback" for e in rb_evidence)
+            )
+            # Lab arrives after the rollback: the system keeps the batch closed.
+            _rb_lab_review, rb_ruling = flow.supplement_and_adjudicate(
+                "REV-RB-DISP-2", {"lab_eff_pct": 88.0}, actor="lab_assay", now_ts=1700006100
+            )
+            rollback_auto_void_verified = rollback_auto_void_verified and (
+                rb_ruling.decision == "auto_voided_formula_rollback" and rb_ruling.publishable is False
+            )
+            checks.append(
+                f"rollback_void:target=v{rb_res.restored_version},"
+                f"voided={list(rb_res.voided_review_batches)},"
+                f"status={rb_review_after.status if rb_review_after else None},"
+                f"post_lab_decision={rb_ruling.decision}"
+            )
+
+            # ---- Tower C: same lineage at lab time -> system publishes ------------
+            tower_c = "T-REV-OK"
+            store.ensure_tower_formula(tower_c, now_ts=1700007000)
+            drift_c = build_drift_scenario_readings(
+                tower_c, "C1", ((1, 99.0), (2, 76.5), (3, 98.0), (4, 78.5)), base_ts=1700007100
+            )
+            ok_out = flow.submit_batch(BatchExecutionRequest(
+                "REV-OK-DISP", tower_c, drift_c, None, 3, 0,
+                "micro_batch", None, True, 1700007200,
+            ))
+            ok_review_before = ok_out.review
+            assert ok_review_before is not None
+            candidate_weights = tuple(float(w) for w in ok_review_before.candidate.get("weights", ()))
+            ok_review_after, ok_ruling = flow.supplement_and_adjudicate(
+                "REV-OK-DISP",
+                lab_payload={"lab_eff_pct": 90.6, "lab_outlet_h2s": 16.0, "analyst": "LAB-9"},
+                actor="lab_assay", now_ts=1700008000,
+            )
+            active_c = store.get_active_formula(tower_c)
+            ok_evidence = store.list_review_evidence("REV-OK-DISP")
+            same_lineage_publish = (
+                ok_ruling.decision == DECISION_APPROVE_PUBLISH
+                and ok_ruling.publishable is True
+                and ok_review_after.status == "approved_published"
+                and ok_review_after.publish_version == 2
+                and active_c.formula_version == 2
+                and tuple(active_c.weights) == candidate_weights
+                and float(active_c.base_alkali_g_l) == 18.5
+                and any(e.event_type == "review_adjudicated_publish" for e in ok_evidence)
+                and any(e.event_type == "batch_published" for e in ok_evidence)
+            )
+            checks.append(
+                f"same_lineage_publish:decision={ok_ruling.decision},"
+                f"publish_v{ok_review_after.publish_version},"
+                f"weights_match={tuple(active_c.weights) == candidate_weights},"
+                f"evidence_events={len(ok_evidence)}"
+            )
+
+            evidence_event_count = len(store.list_review_evidence("REV-DISP-1"))
+            passed = (
+                dispersion_verdict == "HOLD"
+                and dispersion_pct > 18.0
+                and formula_frozen_version == 1
+                and advice_frozen
+                and abs(advice_recommended - 18.5) < 1e-9
+                and review_opened
+                and concurrent_all_effective
+                and concurrent_final_version == 1 + n
+                and rollback_auto_void_verified
+                and skew_rejected_with_evidence
+                and same_lineage_publish
+            )
+            return ReviewLifecycleReport(
+                dispersion_batch_id="REV-DISP-1",
+                dispersion_verdict=dispersion_verdict,
+                dispersion_pct=round(dispersion_pct, 6),
+                formula_frozen_at_version=formula_frozen_version,
+                advice_frozen=advice_frozen,
+                advice_recommended_g_l=advice_recommended,
+                review_opened_pending=review_opened,
+                concurrent_batch_count=n,
+                concurrent_all_effective=concurrent_all_effective,
+                concurrent_final_version=concurrent_final_version,
+                rollback_target_version=1,
+                rollback_voided_batches=rb_res.voided_review_batches,
+                rollback_auto_void_verified=rollback_auto_void_verified,
+                skew_adjudication_decision=skew_ruling.decision,
+                skew_rejected_with_evidence=skew_rejected_with_evidence,
+                same_lineage_publish_decision=ok_ruling.decision,
+                same_lineage_publish_version=ok_review_after.publish_version,
+                publish_with_evidence=same_lineage_publish,
+                evidence_event_count=evidence_event_count,
+                passed=passed,
+                checks=tuple(checks),
+            )
+        finally:
+            store.close()
+
     def run_fault_replay(self, seeds: int = 6) -> FaultReplaySummary:
-        """Run combined 5-way parity fuzzer and rollback dirty-state isolation replay."""
+        """Run combined 5-way parity fuzzer, rollback isolation replay, and review lifecycle."""
         parity = self.run_five_way_parity_fuzz(seeds=seeds)
         rollback = self.run_rollback_isolation_replay()
-        return FaultReplaySummary(parity, rollback, parity.all_passed and rollback.passed)
+        review = self.run_review_lifecycle_replay()
+        return FaultReplaySummary(
+            parity, rollback,
+            parity.all_passed and rollback.passed and review.passed,
+            review,
+        )
+
+    def run_review_replay(self, concurrent_batches: int = 6) -> ReviewLifecycleReport:
+        """Short alias for :meth:`run_review_lifecycle_replay`."""
+        return self.run_review_lifecycle_replay(concurrent_batches=concurrent_batches)

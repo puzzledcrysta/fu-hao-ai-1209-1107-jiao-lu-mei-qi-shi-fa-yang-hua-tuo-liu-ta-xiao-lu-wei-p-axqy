@@ -13,6 +13,22 @@ class BatchConflictError(RuntimeError):
     """Raised when an existing batch_id is replayed with a mismatched digest."""
 
 
+class ReviewStateError(RuntimeError):
+    """Raised when a batch review transition violates its persisted lifecycle state."""
+
+
+# Batch review lifecycle statuses.
+REVIEW_PENDING = "pending_review"
+REVIEW_APPROVED_PUBLISHED = "approved_published"
+REVIEW_REJECTED = "rejected"
+REVIEW_VOIDED_ROLLBACK = "voided_rollback"
+
+# System adjudication decisions.
+DECISION_APPROVE_PUBLISH = "approve_publish"
+DECISION_REJECT_STALE = "reject_version_skew"
+DECISION_AUTO_VOID_ROLLBACK = "auto_voided_formula_rollback"
+
+
 @dataclass(frozen=True)
 class AlkaliFormula:
     """Versioned normalization and regression parameters for a desulfurization tower."""
@@ -106,9 +122,55 @@ class FormulaRollbackResult:
     rolled_back_versions: tuple[int, ...]
     rolled_back_batches: tuple[str, ...]
     reason: str
+    voided_review_batches: tuple[str, ...] = ()
 
     def as_dict(self) -> dict[str, object]:
         data = asdict(self)
         data["rolled_back_versions"] = list(self.rolled_back_versions)
         data["rolled_back_batches"] = list(self.rolled_back_batches)
+        data["voided_review_batches"] = list(self.voided_review_batches)
         return data
+
+
+@dataclass(frozen=True)
+class BatchReviewRecord:
+    """Persistent review lifecycle row for a batch suspended by reconciliation."""
+
+    batch_id: str
+    tower_id: str
+    base_formula_version: int
+    hold_reasons: tuple[str, ...]
+    drift_pct: float
+    commit_status: str
+    status: str
+    decision: str
+    publish_version: int | None
+    candidate: dict[str, object]
+    lab_payload: dict[str, object]
+    adjudication: dict[str, object]
+    evidence_digest: str
+    created_ts: int
+    updated_ts: int
+    resolved_ts: int | None
+
+    def as_dict(self) -> dict[str, object]:
+        data = asdict(self)
+        data["hold_reasons"] = list(self.hold_reasons)
+        return data
+
+
+@dataclass(frozen=True)
+class ReviewEvidenceEvent:
+    """Append-only, digest-chained evidence entry for a review decision basis."""
+
+    evidence_id: str
+    batch_id: str
+    tower_id: str
+    event_type: str
+    actor: str
+    detail: dict[str, object]
+    evidence_digest: str
+    created_ts: int
+
+    def as_dict(self) -> dict[str, object]:
+        return asdict(self)
